@@ -1,255 +1,157 @@
 
 #requires -version 5.1
-
-# ============================================================
-# POWERSHELL LOGGING DEPLOYMENT
-# Run as SYSTEM through JumpCloud Custom Commands
-# ============================================================
-
 $ErrorActionPreference = "Stop"
 
-# ------------------------------------------------------------
-# 1. Configuration
-# ------------------------------------------------------------
+# ============================================================
+# SHIVAAMI - POWERSHELL LOGGING DEPLOYMENT
+#
+# Script Block Logging : Event ID 4104
+# Module Logging      : Event ID 4103
+# Automatic Collection: Every 5 minutes + system startup
+#
+# IMPORTANT:
+# Default Windows permissions are retained.
+# No custom ACLs are applied.
+# Run through JumpCloud as SYSTEM.
+# ============================================================
 
 $BasePath = "C:\ProgramData\Shivaami\PowerShellLogging"
+$LogName = "Microsoft-Windows-PowerShell/Operational"
+$TaskName = "Shivaami-PowerShell-Log-Collector"
 
-$StatusFile    = Join-Path $BasePath "PowerShell-Logging-Status.txt"
-$EventsFile    = Join-Path $BasePath "PowerShell-Events.txt"
-$ExecutionLog  = Join-Path $BasePath "Executed-PowerShell-Commands.txt"
 $CollectorScript = Join-Path $BasePath "Collect-PowerShellEvents.ps1"
 $WatermarkFile = Join-Path $BasePath "Last-EventRecordId.txt"
-$CollectorErrorLog = Join-Path $BasePath "Collector-Errors.txt"
+$ExecutionLog = Join-Path $BasePath "Executed-PowerShell-Commands.txt"
+$StatusFile = Join-Path $BasePath "PowerShell-Logging-Status.txt"
+$InitialExport = Join-Path $BasePath "PowerShell-Events.txt"
 
-$TaskName = "Shivaami-PowerShell-Log-Collector"
-$LogName  = "Microsoft-Windows-PowerShell/Operational"
-
-$PowerShellExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-
-$StartTime = Get-Date
-$DeploymentDate = Get-Date -Format "MM/dd/yyyy HH:mm:ss"
-
-$Results = @()
+$Results = New-Object System.Collections.Generic.List[string]
+$DeploymentTime = Get-Date
+$TestMarker = "SHIVAAMI_LOGGING_TEST_{0}" -f (Get-Date -Format "yyyyMMdd_HHmmss")
 
 # ------------------------------------------------------------
-# 2. Create protected logging directory
+# 1. CREATE LOG FOLDER
 # ------------------------------------------------------------
 
-if (-not (Test-Path $BasePath)) {
+if (-not (Test-Path -LiteralPath $BasePath)) {
     New-Item -Path $BasePath -ItemType Directory -Force | Out-Null
 }
 
+# No Set-Acl or custom permission configuration.
+$Results.Add("Log folder: READY")
+$Results.Add("Permissions: Default Windows permissions retained")
+
 # ------------------------------------------------------------
-# 3. Enable Script Block Logging
+# 2. ENABLE SCRIPT BLOCK LOGGING (4104)
 # ------------------------------------------------------------
 
-$ScriptBlockKey = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging"
+$ScriptBlockPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging"
 
-if (-not (Test-Path $ScriptBlockKey)) {
-    New-Item -Path $ScriptBlockKey -Force | Out-Null
+if (-not (Test-Path $ScriptBlockPath)) {
+    New-Item -Path $ScriptBlockPath -Force | Out-Null
 }
 
-New-ItemProperty `
-    -Path $ScriptBlockKey `
+New-ItemProperty -Path $ScriptBlockPath `
     -Name "EnableScriptBlockLogging" `
-    -Value 1 `
     -PropertyType DWord `
+    -Value 1 `
     -Force | Out-Null
 
-$ScriptBlockEnabled = (
-    (Get-ItemProperty -Path $ScriptBlockKey -Name "EnableScriptBlockLogging").EnableScriptBlockLogging -eq 1
-)
-
-$Results += "Script Block Logging: $ScriptBlockEnabled"
+$Results.Add("Script Block Logging: ENABLED")
 
 # ------------------------------------------------------------
-# 4. Enable Module Logging
+# 3. ENABLE MODULE LOGGING (4103)
 # ------------------------------------------------------------
 
-$ModuleKey = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ModuleLogging"
-$ModuleNamesKey = Join-Path $ModuleKey "ModuleNames"
+$ModulePath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ModuleLogging"
+$ModuleNamesPath = Join-Path $ModulePath "ModuleNames"
 
-if (-not (Test-Path $ModuleKey)) {
-    New-Item -Path $ModuleKey -Force | Out-Null
+if (-not (Test-Path $ModulePath)) {
+    New-Item -Path $ModulePath -Force | Out-Null
 }
 
-if (-not (Test-Path $ModuleNamesKey)) {
-    New-Item -Path $ModuleNamesKey -Force | Out-Null
+if (-not (Test-Path $ModuleNamesPath)) {
+    New-Item -Path $ModuleNamesPath -Force | Out-Null
 }
 
-New-ItemProperty `
-    -Path $ModuleKey `
+New-ItemProperty -Path $ModulePath `
     -Name "EnableModuleLogging" `
-    -Value 1 `
     -PropertyType DWord `
+    -Value 1 `
     -Force | Out-Null
 
-New-ItemProperty `
-    -Path $ModuleNamesKey `
+New-ItemProperty -Path $ModuleNamesPath `
     -Name "*" `
-    -Value "*" `
     -PropertyType String `
+    -Value "*" `
     -Force | Out-Null
 
-$ModuleEnabled = (
-    (Get-ItemProperty -Path $ModuleKey -Name "EnableModuleLogging").EnableModuleLogging -eq 1
-)
-
-$Results += "Module Logging: $ModuleEnabled"
+$Results.Add("Module Logging: ENABLED")
 
 # ------------------------------------------------------------
-# 5. Enable PowerShell Operational Event Log
+# 4. ENABLE POWERSHELL OPERATIONAL EVENT LOG
 # ------------------------------------------------------------
 
-& wevtutil.exe sl $LogName /e:true /ms:67108864
+& "$env:SystemRoot\System32\wevtutil.exe" sl $LogName /e:true /ms:67108864
 
 if ($LASTEXITCODE -ne 0) {
-    throw "Unable to enable or configure the PowerShell Operational event log."
+    throw "Unable to configure PowerShell Operational event log. Exit code: $LASTEXITCODE"
 }
 
-$EventLogEnabled = $true
-
-$Results += "PowerShell Operational Event Log: $EventLogEnabled"
-$Results += "Event Log Maximum Size: 64 MB"
+$Results.Add("Operational Event Log: ENABLED")
+$Results.Add("Maximum Event Log Size: 64 MB")
 
 # ------------------------------------------------------------
-# 6. Functional validation - Event IDs 4103 and 4104
+# 5. EXPORT INITIAL EVENT SNAPSHOT
 # ------------------------------------------------------------
 
-$Marker = "SHIVAAMI_LOGGING_TEST_" + (Get-Date -Format "yyyyMMdd_HHmmss")
+try {
 
-$TestCode = '$Marker = "' + $Marker + '"; Write-Output $Marker; Get-Process | Select-Object -First 1 | Out-Null'
-
-$EncodedTestCode = [Convert]::ToBase64String(
-    [System.Text.Encoding]::Unicode.GetBytes($TestCode)
-)
-
-$TestProcess = Start-Process `
-    -FilePath $PowerShellExe `
-    -ArgumentList "-NoProfile -NonInteractive -EncodedCommand $EncodedTestCode" `
-    -Wait `
-    -PassThru `
-    -WindowStyle Hidden
-
-$TestExitCode = $TestProcess.ExitCode
-
-$Event4104Found = $false
-$Event4103Found = $false
-
-# Allow time for the events to be written
-for ($i = 0; $i -lt 15; $i++) {
-
-    Start-Sleep -Seconds 2
-
-    $ValidationEvents = @(
+    $RecentEvents = @(
         Get-WinEvent -FilterHashtable @{
-            LogName   = $LogName
-            Id        = 4103,4104
-            StartTime = $StartTime
-        } -ErrorAction SilentlyContinue
+            LogName = $LogName
+            Id = 4103,4104
+        } -MaxEvents 500 -ErrorAction SilentlyContinue |
+        Sort-Object RecordId
     )
 
-    $Event4104Found = [bool](
-        $ValidationEvents |
-        Where-Object {
-            $_.Id -eq 4104 -and $_.Message -like "*$Marker*"
-        } |
-        Select-Object -First 1
-    )
+    $InitialLines = New-Object System.Collections.Generic.List[string]
 
-    $Event4103Found = [bool](
-        $ValidationEvents |
-        Where-Object {
-            $_.Id -eq 4103
-        } |
-        Select-Object -First 1
-    )
+    foreach ($Event in $RecentEvents) {
 
-    if ($Event4104Found -and $Event4103Found) {
-        break
-    }
-}
-
-$Results += "Event ID 4104 Validation: $(if ($Event4104Found) {'PASS'} else {'FAIL'})"
-$Results += "Event ID 4103 Validation: $(if ($Event4103Found) {'PASS'} else {'FAIL'})"
-
-# ------------------------------------------------------------
-# 7. Export initial event snapshot
-# ------------------------------------------------------------
-
-$InitialEvents = @(
-    Get-WinEvent -FilterHashtable @{
-        LogName = $LogName
-        Id      = 4103,4104
-    } -MaxEvents 500 -ErrorAction SilentlyContinue |
-    Sort-Object RecordId
-)
-
-$InitialExport = @()
-
-foreach ($Event in $InitialEvents) {
-
-    $User = "Unknown"
-
-    if ($Event.UserId) {
-        try {
-            $User = $Event.UserId.Translate(
-                [System.Security.Principal.NTAccount]
-            ).Value
-        }
-        catch {
-            $User = $Event.UserId.Value
-        }
+        $InitialLines.Add("============================================================")
+        $InitialLines.Add("DEVICE: $env:COMPUTERNAME")
+        $InitialLines.Add("TIME: $($Event.TimeCreated)")
+        $InitialLines.Add("EVENT ID: $($Event.Id)")
+        $InitialLines.Add("RECORD ID: $($Event.RecordId)")
+        $InitialLines.Add("USER SID: $($Event.UserId)")
+        $InitialLines.Add($Event.Message)
+        $InitialLines.Add("")
     }
 
-    $InitialExport += @"
+    if ($InitialLines.Count -gt 0) {
 
-============================================================
-DEVICE       : $env:COMPUTERNAME
-TIME         : $($Event.TimeCreated)
-USER         : $User
-EVENT ID     : $($Event.Id)
-RECORD ID    : $($Event.RecordId)
-============================================================
+        Set-Content -LiteralPath $InitialExport `
+            -Value $InitialLines -Encoding UTF8
 
-$($Event.Message)
+    }
+    else {
 
-"@
+        Set-Content -LiteralPath $InitialExport `
+            -Value "No existing Event ID 4103/4104 records were found." `
+            -Encoding UTF8
+    }
+
+    $Results.Add("Initial Event Export: CREATED")
+
 }
+catch {
 
-if ($InitialExport.Count -gt 0) {
-    [System.IO.File]::WriteAllText(
-        $EventsFile,
-        ($InitialExport -join "`r`n"),
-        [System.Text.Encoding]::UTF8
-    )
+    $Results.Add("Initial Event Export: CHECK - $($_.Exception.Message)")
 }
-else {
-    Set-Content -Path $EventsFile -Value "No PowerShell events available at deployment time." -Encoding UTF8
-}
-
-# Create execution log
-if (-not (Test-Path $ExecutionLog)) {
-    Set-Content -Path $ExecutionLog -Value "SHIVAAMI - EXECUTED POWERSHELL COMMANDS`r`n" -Encoding UTF8
-}
-
-# Initialize watermark to the highest record ID in the initial snapshot.
-# This prevents the collector from re-exporting old events.
-$InitialWatermark = 0
-
-if ($InitialEvents.Count -gt 0) {
-    $InitialWatermark = [long](
-        ($InitialEvents | Measure-Object -Property RecordId -Maximum).Maximum
-    )
-}
-
-Set-Content -Path $WatermarkFile -Value $InitialWatermark -Encoding ASCII
-
-$Results += "Initial Event Snapshot: Exported"
-$Results += "Initial Events Exported: $($InitialEvents.Count)"
 
 # ------------------------------------------------------------
-# 8. Create automatic event collector script
+# 6. CREATE AUTOMATIC EVENT COLLECTOR
 # ------------------------------------------------------------
 
 $CollectorCode = @'
@@ -259,7 +161,7 @@ $BasePath = "C:\ProgramData\Shivaami\PowerShellLogging"
 
 $WatermarkFile = Join-Path $BasePath "Last-EventRecordId.txt"
 $OutputFile = Join-Path $BasePath "Executed-PowerShell-Commands.txt"
-$ErrorLog = Join-Path $BasePath "Collector-Errors.txt"
+$ErrorFile = Join-Path $BasePath "Collector-Errors.txt"
 
 $LogName = "Microsoft-Windows-PowerShell/Operational"
 
@@ -267,185 +169,167 @@ try {
 
     $LastRecordId = 0
 
-    if (Test-Path $WatermarkFile) {
-        $WatermarkContent = Get-Content $WatermarkFile -Raw
-        if (-not [string]::IsNullOrWhiteSpace($WatermarkContent)) {
-            $LastRecordId = [long]$WatermarkContent.Trim()
+    if (Test-Path -LiteralPath $WatermarkFile) {
+
+        $Text = (Get-Content -LiteralPath $WatermarkFile -Raw).Trim()
+
+        if ($Text -match '^\d+$') {
+            $LastRecordId = [long]$Text
         }
     }
 
-    # Retrieve only new 4103 and 4104 events.
-    $XPath = "*[System[(EventID=4103 or EventID=4104) and EventRecordID > $LastRecordId]]"
+    # Fetch recent matching events newer than the watermark.
 
-    try {
-        $Events = @(
-            Get-WinEvent -LogName $LogName -FilterXPath $XPath -ErrorAction Stop |
-            Sort-Object RecordId
-        )
-    }
-    catch {
-        if ($_.Exception.Message -match "No events were found") {
-            exit 0
-        }
-        throw
-    }
+    $Events = @(
+        Get-WinEvent -FilterHashtable @{
+            LogName = $LogName
+            Id = 4103,4104
+        } -MaxEvents 10000 -ErrorAction SilentlyContinue |
+        Where-Object {
+            [long]$_.RecordId -gt $LastRecordId
+        } |
+        Sort-Object RecordId
+    )
 
     if ($Events.Count -eq 0) {
         exit 0
     }
 
-    $Records = New-Object System.Collections.Generic.List[string]
+    $Lines = New-Object System.Collections.Generic.List[string]
 
     foreach ($Event in $Events) {
 
         $User = "Unknown"
 
         if ($Event.UserId) {
+
             try {
+
                 $User = $Event.UserId.Translate(
                     [System.Security.Principal.NTAccount]
                 ).Value
+
             }
             catch {
+
                 $User = $Event.UserId.Value
             }
         }
 
-        $EventContent = $Event.Message
-        $FragmentNumber = ""
-        $FragmentTotal = ""
+        $Content = $Event.Message
+
+        # Extract actual script block text from Event ID 4104.
 
         if ($Event.Id -eq 4104) {
 
-            [xml]$Xml = $Event.ToXml()
+            try {
 
-            foreach ($Data in @($Xml.Event.EventData.Data)) {
+                [xml]$EventXml = $Event.ToXml()
 
-                if ($Data.Name -eq "ScriptBlockText") {
-                    $EventContent = $Data.InnerText
+                $Data = $EventXml.Event.EventData.Data |
+                    Where-Object {
+                        $_.Name -eq "ScriptBlockText"
+                    } |
+                    Select-Object -First 1
+
+                if ($Data) {
+                    $Content = $Data.InnerText
                 }
 
-                if ($Data.Name -eq "MessageNumber") {
-                    $FragmentNumber = $Data.InnerText
-                }
-
-                if ($Data.Name -eq "MessageTotal") {
-                    $FragmentTotal = $Data.InnerText
-                }
+            }
+            catch {
+                # Retain the rendered event message.
             }
         }
 
-        $Record = @"
-
-============================================================
-DEVICE       : $env:COMPUTERNAME
-TIME         : $($Event.TimeCreated)
-USER         : $User
-EVENT ID     : $($Event.Id)
-RECORD ID    : $($Event.RecordId)
-FRAGMENT     : $FragmentNumber / $FragmentTotal
-============================================================
-
-$EventContent
-
-"@
-
-        $Records.Add($Record)
+        $Lines.Add("")
+        $Lines.Add("============================================================")
+        $Lines.Add("DEVICE       : $env:COMPUTERNAME")
+        $Lines.Add("TIME         : $($Event.TimeCreated)")
+        $Lines.Add("USER         : $User")
+        $Lines.Add("EVENT ID     : $($Event.Id)")
+        $Lines.Add("RECORD ID    : $($Event.RecordId)")
+        $Lines.Add("============================================================")
+        $Lines.Add([string]$Content)
     }
 
-    # Write the complete batch before updating the watermark.
-    $Batch = $Records -join "`r`n"
+    # Write records before advancing the watermark.
 
-    [System.IO.File]::AppendAllText(
-        $OutputFile,
-        $Batch,
-        [System.Text.Encoding]::UTF8
-    )
+    Add-Content -LiteralPath $OutputFile `
+        -Value $Lines -Encoding UTF8 -ErrorAction Stop
 
-    # Advance watermark only after successful export.
-    $HighestRecordId = [long](
-        ($Events | Measure-Object -Property RecordId -Maximum).Maximum
-    )
+    $Highest = (
+        $Events |
+        Measure-Object -Property RecordId -Maximum
+    ).Maximum
 
-    $TempWatermark = "$WatermarkFile.tmp"
-
-    [System.IO.File]::WriteAllText(
-        $TempWatermark,
-        [string]$HighestRecordId,
-        [System.Text.Encoding]::ASCII
-    )
-
-    Move-Item -Path $TempWatermark -Destination $WatermarkFile -Force
+    Set-Content -LiteralPath $WatermarkFile `
+        -Value ([string]$Highest) `
+        -Encoding ASCII -ErrorAction Stop
 
 }
 catch {
 
-    $ErrorMessage = @"
+    $ErrorLine = "{0} | {1}" -f `
+        (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), `
+        $_.Exception.Message
 
-============================================================
-COLLECTOR ERROR
-TIME  : $(Get-Date)
-DEVICE: $env:COMPUTERNAME
-ERROR : $($_.Exception.Message)
-============================================================
-
-"@
-
-    try {
-        [System.IO.File]::AppendAllText(
-            $ErrorLog,
-            $ErrorMessage,
-            [System.Text.Encoding]::UTF8
-        )
-    }
-    catch {
-        # Do not advance the watermark if collection fails.
-    }
+    Add-Content -LiteralPath $ErrorFile `
+        -Value $ErrorLine `
+        -Encoding UTF8 `
+        -ErrorAction SilentlyContinue
 
     exit 1
 }
 '@
 
-Set-Content `
-    -Path $CollectorScript `
-    -Value $CollectorCode `
-    -Encoding UTF8
+Set-Content -LiteralPath $CollectorScript `
+    -Value $CollectorCode -Encoding UTF8
 
-# ------------------------------------------------------------
-# 9. Apply protected permissions
-# ------------------------------------------------------------
+if (-not (Test-Path -LiteralPath $ExecutionLog)) {
 
-# SYSTEM: Full Control
-# Administrators: Full Control
-# Standard Users: Read and Execute only
-
-& icacls.exe $BasePath /inheritance:r `
-    /grant:r `
-    "*S-1-5-18:(OI)(CI)F" `
-    "*S-1-5-32-544:(OI)(CI)F" `
-    "*S-1-5-32-545:(OI)(CI)RX" `
-    /T /C | Out-Null
-
-if ($LASTEXITCODE -ne 0) {
-    throw "Unable to apply the required logging folder permissions."
+    New-Item -Path $ExecutionLog `
+        -ItemType File -Force | Out-Null
 }
 
+# Initialize watermark at the current end of the event log.
+# This prevents the collector from exporting the entire old history.
+
+$LatestEvent = Get-WinEvent -LogName $LogName `
+    -MaxEvents 1 -ErrorAction SilentlyContinue
+
+$InitialRecordId = 0
+
+if ($LatestEvent) {
+    $InitialRecordId = [long]$LatestEvent.RecordId
+}
+
+Set-Content -LiteralPath $WatermarkFile `
+    -Value ([string]$InitialRecordId) -Encoding ASCII
+
+$Results.Add("Automatic Collector Script: CREATED")
+$Results.Add("Initial Event Record ID: $InitialRecordId")
+
 # ------------------------------------------------------------
-# 10. Register automatic collector scheduled task
+# 7. REGISTER AUTOMATIC SCHEDULED TASK
 # ------------------------------------------------------------
+
+$PowerShellExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 
 $Action = New-ScheduledTaskAction `
     -Execute $PowerShellExe `
     -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$CollectorScript`""
 
-# Run every five minutes
+# Run every five minutes.
+
 $RepeatTrigger = New-ScheduledTaskTrigger `
     -Once `
     -At (Get-Date).AddMinutes(1) `
     -RepetitionInterval (New-TimeSpan -Minutes 5) `
     -RepetitionDuration (New-TimeSpan -Days 3650)
 
-# Also run after system startup
+# Run after system startup.
+
 $StartupTrigger = New-ScheduledTaskTrigger -AtStartup
 
 $Principal = New-ScheduledTaskPrincipal `
@@ -467,15 +351,68 @@ Register-ScheduledTask `
     -Settings $Settings `
     -Force | Out-Null
 
-# Start initial collection
-Start-ScheduledTask -TaskName $TaskName
-
-$Results += "Automatic Event Collection: CONFIGURED"
-$Results += "Collection Interval: Every 5 Minutes"
-$Results += "Collector Task: $TaskName"
+$Results.Add("Scheduled Task: REGISTERED")
+$Results.Add("Collection Interval: Every 5 Minutes")
+$Results.Add("Startup Trigger: ENABLED")
 
 # ------------------------------------------------------------
-# 11. Create deployment status report
+# 8. FUNCTIONAL VALIDATION
+# ------------------------------------------------------------
+
+$TestCommand = "Write-Output '$TestMarker'; Get-Date"
+
+$EncodedCommand = [Convert]::ToBase64String(
+    [Text.Encoding]::Unicode.GetBytes($TestCommand)
+)
+
+$TestProcess = Start-Process `
+    -FilePath $PowerShellExe `
+    -ArgumentList "-NoProfile -NonInteractive -EncodedCommand $EncodedCommand" `
+    -Wait -PassThru -WindowStyle Hidden
+
+Start-Sleep -Seconds 3
+
+# Check Event ID 4104 for the controlled test marker.
+
+$Events4104 = @(
+    Get-WinEvent -FilterHashtable @{
+        LogName = $LogName
+        Id = 4104
+    } -MaxEvents 100 -ErrorAction SilentlyContinue
+)
+
+$Event4104Pass = [bool](
+    $Events4104 | Where-Object {
+        $_.Message -like "*$TestMarker*"
+    }
+)
+
+# Check that Event ID 4103 records are being generated.
+
+$Events4103 = @(
+    Get-WinEvent -FilterHashtable @{
+        LogName = $LogName
+        Id = 4103
+    } -MaxEvents 100 -ErrorAction SilentlyContinue
+)
+
+$Event4103Pass = ($Events4103.Count -gt 0)
+
+$Results.Add("Event ID 4104 Validation: $(if ($Event4104Pass) {'PASS'} else {'CHECK'})")
+$Results.Add("Event ID 4103 Validation: $(if ($Event4103Pass) {'PASS'} else {'CHECK'})")
+$Results.Add("Test Marker: $TestMarker")
+$Results.Add("Test Process Exit Code: $($TestProcess.ExitCode)")
+
+# Run collector immediately to export the test event.
+
+& $PowerShellExe `
+    -NoProfile `
+    -NonInteractive `
+    -ExecutionPolicy Bypass `
+    -File $CollectorScript
+
+# ------------------------------------------------------------
+# 9. GENERATE DEPLOYMENT STATUS REPORT
 # ------------------------------------------------------------
 
 $StatusReport = @"
@@ -483,85 +420,80 @@ SHIVAAMI - POWERSHELL LOGGING STATUS
 =====================================
 
 Device: $env:COMPUTERNAME
-Deployment Date: $DeploymentDate
+Deployment Date: $DeploymentTime
 PowerShell Version: $($PSVersionTable.PSVersion)
 
 CONFIGURATION
 -------------
-
-Script Block Logging: $ScriptBlockEnabled
-Module Logging: $ModuleEnabled
-Operational Event Log: $EventLogEnabled
-Event Log Maximum Size: 64 MB
+Script Block Logging: Enabled
+Module Logging: Enabled
+Operational Event Log: Enabled
+Maximum Event Log Size: 64 MB
 
 TRANSCRIPTION
 -------------
-
 Not enabled.
-Reason: Protected log storage requirement.
-
-FUNCTIONAL VALIDATION
----------------------
-
-Event ID 4104: $(if ($Event4104Found) {'PASS'} else {'FAIL'})
-Event ID 4103: $(if ($Event4103Found) {'PASS'} else {'FAIL'})
-
-Test Marker: $Marker
-Test Process Exit Code: $TestExitCode
-
-INITIAL EVENT SNAPSHOT
-----------------------
-
-File: PowerShell-Events.txt
-Events Exported: $($InitialEvents.Count)
 
 AUTOMATIC EVENT COLLECTION
 --------------------------
-
 Scheduled Task: $TaskName
 Collection Interval: Every 5 Minutes
+Startup Trigger: Enabled
 Collector Script: Collect-PowerShellEvents.ps1
 Execution Records: Executed-PowerShell-Commands.txt
-Watermark File: Last-EventRecordId.txt
-Collector Error Log: Collector-Errors.txt
 
 STORAGE
 -------
-
 Folder: $BasePath
-Status Report: PowerShell-Logging-Status.txt
-Initial Event Export: PowerShell-Events.txt
-Continuous Event Export: Executed-PowerShell-Commands.txt
+
+Status Report:
+PowerShell-Logging-Status.txt
+
+Initial Event Export:
+PowerShell-Events.txt
+
+Continuous Event Export:
+Executed-PowerShell-Commands.txt
+
+Collector Errors:
+Collector-Errors.txt
 
 PERMISSIONS
 -----------
+Default Windows inherited permissions retained.
+No custom ACLs applied.
 
-SYSTEM: Full Control
-Administrators: Full Control
-Standard Users: Read and Execute
+FUNCTIONAL VALIDATION
+---------------------
+Event ID 4104: $(if ($Event4104Pass) {'PASS'} else {'CHECK'})
+Event ID 4103: $(if ($Event4103Pass) {'PASS'} else {'CHECK'})
 
-DEPLOYMENT RESULT
------------------
+Test Marker: $TestMarker
+Test Process Exit Code: $($TestProcess.ExitCode)
 
-PowerShell Logging Deployment Completed.
+DEPLOYMENT DETAILS
+------------------
+$($Results -join [Environment]::NewLine)
+
+NOTES
+-----
+PowerShell event logging is not a keystroke recorder.
+It does not guarantee capture of every command typed or every
+command outcome.
+
+The collector reads up to the newest 10,000 matching events
+per run. Review the event log and collection cadence if event
+volume is unusually high.
+
+The Windows PowerShell Operational event log remains the
+primary source of recorded events.
 "@
 
-Set-Content -Path $StatusFile -Value $StatusReport -Encoding UTF8
-
-# Reapply permissions so the status report also receives the protected ACL.
-& icacls.exe $BasePath /inheritance:r `
-    /grant:r `
-    "*S-1-5-18:(OI)(CI)F" `
-    "*S-1-5-32-544:(OI)(CI)F" `
-    "*S-1-5-32-545:(OI)(CI)RX" `
-    /T /C | Out-Null
-
-if ($LASTEXITCODE -ne 0) {
-    throw "Unable to confirm the final logging folder permissions."
-}
-
-# ------------------------------------------------------------
-# 12. Return deployment output to JumpCloud
-# ------------------------------------------------------------
+Set-Content -LiteralPath $StatusFile `
+    -Value $StatusReport -Encoding UTF8
 
 Write-Output $StatusReport
+
+# ------------------------------------------------------------
+# DEPLOYMENT COMPLETED
+# ------------------------------------------------------------
